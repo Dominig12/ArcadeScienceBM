@@ -1,5 +1,6 @@
 using ArcadeScienceBM.Core;
 using Interceptor.Core.Actions;
+using System.Net;
 using Interceptor.Core.Datasets;
 using Interceptor.Sdk;
 
@@ -31,7 +32,8 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
     }
     private static bool Complete(TetrisDisplay? d)=>d is {Board:not null,Score:not null,Lines:not null,Level:not null,Paused:false,GameOver:false};
     private async Task<DatasetRecord<TetrisReading>> WaitAsync(long revision,ActionTarget? target,
-        Func<TetrisDisplay,bool> predicate,TimeSpan timeout,CancellationToken ct,Task pump)
+        Func<TetrisDisplay,bool> predicate,TimeSpan timeout,CancellationToken ct,Task pump,
+        string waiting="Ожидание подтверждения состояния")
     {
         using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(timeout);
@@ -46,7 +48,7 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
                     throw new InvalidOperationException("Игровое окно изменилось или связь потеряна.");
                 if(r is not null&&r.Revision>revision&&r.Value.Display is {} d)
                 {
-                    Display(d,"Ожидание подтверждения состояния");
+                    Display(d,waiting);
                     if(d.GameOver==true&&target is not null)throw new InvalidOperationException("Партия завершена.");
                     if(d.Paused==true&&target is not null)throw new InvalidOperationException("Игра поставлена на паузу.");
                     if(Complete(d)&&predicate(d))return r;
@@ -56,7 +58,7 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
         }
         catch(OperationCanceledException) when(!ct.IsCancellationRequested)
         {
-            throw new InvalidOperationException("Не удалось однозначно подтвердить игровое состояние. Автоматика остановлена.");
+            throw new InvalidOperationException(waiting + ": состояние не подтверждено за отведённое время.");
         }
     }
     public async Task RunAsync(CancellationToken ct)
@@ -66,12 +68,30 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
         try
         {
             var fixedBoard=Board.Empty();
+            // Distinguish readable telemetry from a working input channel.
+            // A new game is required to identify the settled board unambiguously.
             var r=await WaitAsync(-1,null,d=>d.Score==0&&d.Lines==0&&fixedBoard.ExtractActive(d.Board!) is not null,
-                TimeSpan.FromSeconds(10),ct,pump);
-            var targets=await client.Actions.GetTargetsAsync(ct);
-            var target=targets.SingleOrDefault(t=>t.Identity==r.Identity&&t.Generation==r.Generation
-                &&t.InterfaceName is ("ArcadeTetris" or "NtosTetris")&&t.Actions.Contains("move"))
-                ??throw new InvalidOperationException("Нет авторизованного активного интерфейса тетриса.");
+                TimeSpan.FromSeconds(15),ct,pump,"Начните новую партию (счёт 0), снимите паузу");
+            ActionTarget? target=null;
+            var until=DateTimeOffset.UtcNow.AddSeconds(5);
+            while(target is null)
+            {
+                ct.ThrowIfCancellationRequested();
+                Display(r.Value.Display!,"Поле получено. Проверка канала действий…");
+                ActionTarget[] targets;
+                try{targets=await client.Actions.GetTargetsAsync(ct);}
+                catch(HttpRequestException ex) when(ex.StatusCode==HttpStatusCode.NotFound)
+                {throw new InvalidOperationException("Канал действий отключён в InterceptorTGUI. Проверьте ActionsEnabled и перезапустите хост.",ex);}
+                catch(HttpRequestException ex) when(ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                {throw new InvalidOperationException("ActionKey отклонён. Проверьте ключ действий в настройках подключения.",ex);}
+                target=targets.SingleOrDefault(t=>t.Identity==r.Identity&&t.Generation==r.Generation
+                    &&t.InterfaceName is ("ArcadeTetris" or "NtosTetris")&&t.Actions.Contains("move"));
+                if(target is not null)break;
+                if(DateTimeOffset.UtcNow>=until)
+                    throw new InvalidOperationException("Чтение работает, но нет активного слушателя действий. Обновите InterceptorTGUI, переоткройте окно тетриса и проверьте, что оно доступно для управления.");
+                await Task.Delay(150,ct);
+            }
+            int rejectedPlans=0;
             while(true)
             {
                 ct.ThrowIfCancellationRequested();
@@ -101,17 +121,20 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
                     batch=await client.Actions.WaitAsync(batch,ct);
                     if(batch.State=="rejected")
                     {
+                        if(++rejectedPlans>=4)throw new InvalidOperationException("Четыре плана подряд отклонены: "+(batch.Detail??"TGUI не принял последовательность. Проверьте версию хоста и переоткройте окно игры."));
+                        Display(d,"План отклонён: "+(batch.Detail??"проверка видимого поля")+". Пересчёт…");
                         // A rejected, unexecuted plan may be recomputed from a newer frame.
                         // Never replay an unknown or partially applied sequence.
                         r=await WaitAsync(r.Revision,target,frame=>frame.Score==d.Score&&frame.Lines==d.Lines&&
-                            fixedBoard.ExtractActive(frame.Board!) is not null,TimeSpan.FromSeconds(2),ct,pump);
+                            fixedBoard.ExtractActive(frame.Board!) is not null,TimeSpan.FromSeconds(2),ct,pump,"План отклонён; ожидание нового кадра");
                         continue;
                     }
-                    if(batch.State!="dispatched")throw new InvalidOperationException("Последовательность не подтверждена: "+batch.State);
+                    if(batch.State!="dispatched")throw new InvalidOperationException("Последовательность не подтверждена: "+batch.State+" — "+batch.Detail);
+                    rejectedPlans=0;
                     int score=d.Score!.Value+Rules.ScoreDelta(plan.Lines,d.Level!.Value);
                     int lines=d.Lines!.Value+plan.Lines;
                     r=await WaitAsync(r.Revision,target,frame=>frame.Score==score&&frame.Lines==lines&&
-                        plan.Board.ExtractActive(frame.Board!) is {} p&&(next is null||p.Kind==next),TimeSpan.FromSeconds(2),ct,pump);
+                        plan.Board.ExtractActive(frame.Board!) is {} p&&(next is null||p.Kind==next),TimeSpan.FromSeconds(2),ct,pump,"Команда доставлена; ожидание изменения поля");
                     fixedBoard=plan.Board;
                     continue;
                 }
@@ -123,7 +146,7 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
                 ct.ThrowIfCancellationRequested();
                 var receipt=await client.MoveTetrisAsync(target,command,ct);
                 receipt=await client.Actions.WaitAsync(receipt,ct);
-                if(receipt.State!="dispatched")throw new InvalidOperationException("Команда не подтверждена: "+receipt.State);
+                if(receipt.State!="dispatched")throw new InvalidOperationException("Команда не подтверждена: "+receipt.State+" — "+receipt.Detail);
                 if(command=="drop")
                 {
                     var predicted=plan.Board;
