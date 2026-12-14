@@ -85,6 +85,36 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
                 var active=fixedBoard.ExtractActive(d!.Board!)??throw new InvalidOperationException("Активная фигура не определена.");
                 char? next=d.NextPiece is {Length:1} s&&Rules.Kinds.Contains(s[0])?s[0]:null;
                 var plan=solver.Plan(fixedBoard,active,next)??throw new InvalidOperationException("Нет допустимого хода.");
+                // One atomic browser event-loop turn for a complete placement where supported.
+                // Keep the legacy single input path for older hosts and longer plans.
+                if(target.Actions.Contains("move_sequence")&&plan.Commands.Length<=24)
+                {
+                    var simulated=active;
+                    foreach(var key in plan.Commands.SkipLast(1))
+                        simulated=Rules.Move(fixedBoard,simulated,key)??throw new InvalidOperationException("Недопустимый план.");
+                    var landing=Rules.Drop(fixedBoard,simulated);
+                    string sequence=string.Concat(plan.Commands.Select(k=>k switch{"left"=>"L","right"=>"R","rotate"=>"U","drop"=>"D",_=>throw new InvalidOperationException("Неверная команда.")}));
+                    int[] Encode(Pose p)=>p.Cells.Select(c=>c.R*10+c.C).ToArray();
+                    Display(d,"Автоматика: "+sequence);
+                    ct.ThrowIfCancellationRequested();
+                    var batch=await client.Actions.SubmitAsync(target,"move_sequence",new{@fixed=string.Concat(fixedBoard.Rows),active=Encode(active),kind=active.Kind.ToString(),keys=sequence,landing=Encode(landing)},ct);
+                    batch=await client.Actions.WaitAsync(batch,ct);
+                    if(batch.State=="rejected")
+                    {
+                        // A rejected, unexecuted plan may be recomputed from a newer frame.
+                        // Never replay an unknown or partially applied sequence.
+                        r=await WaitAsync(r.Revision,target,frame=>frame.Score==d.Score&&frame.Lines==d.Lines&&
+                            fixedBoard.ExtractActive(frame.Board!) is not null,TimeSpan.FromSeconds(2),ct,pump);
+                        continue;
+                    }
+                    if(batch.State!="dispatched")throw new InvalidOperationException("Последовательность не подтверждена: "+batch.State);
+                    int score=d.Score!.Value+Rules.ScoreDelta(plan.Lines,d.Level!.Value);
+                    int lines=d.Lines!.Value+plan.Lines;
+                    r=await WaitAsync(r.Revision,target,frame=>frame.Score==score&&frame.Lines==lines&&
+                        plan.Board.ExtractActive(frame.Board!) is {} p&&(next is null||p.Kind==next),TimeSpan.FromSeconds(2),ct,pump);
+                    fixedBoard=plan.Board;
+                    continue;
+                }
                 string command=plan.Commands[0];
                 Display(d,"Автоматика: "+command);
                 Pose? expected=command=="drop"?null:Rules.Move(fixedBoard,active,command);

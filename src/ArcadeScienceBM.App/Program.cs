@@ -54,6 +54,13 @@ internal sealed class MainForm : Form
     private readonly Button step=new(){Text="Один ход",Width=280,Height=34};
     private readonly CheckBox permission=new(){Text="Автоматизация разрешена владельцем сервера",AutoSize=true,MaximumSize=new Size(280,0)};
     private readonly TextBox endpoint=new(){Text="http://127.0.0.1:5000",Width=280};
+    private readonly TextBox readKey=new(){UseSystemPasswordChar=true,Width=280};
+    private readonly TextBox actionKey=new(){UseSystemPasswordChar=true,Width=280};
+    private readonly Label settingsStatus=new(){AutoSize=true,MaximumSize=new Size(500,0)};
+    private readonly Label wireStatus=new(){AutoSize=true,MaximumSize=new Size(600,0),Text="Откройте задачу «Провода» в игре."};
+    private readonly FlowLayoutPanel wireColors=new(){AutoSize=true,WrapContents=true,MaximumSize=new Size(600,0)};
+    private readonly Button wireStart=new(){Text="▶ Решить провода",Width=280,Height=38};
+    private readonly Button wireStop=new(){Text="■ Остановить",Width=280,Height=38};
     private CancellationTokenSource? live;
     public MainForm()
     {
@@ -67,10 +74,33 @@ internal sealed class MainForm : Form
         panel.Controls.Add(new Label{Text="TETRIS / AUTOPILOT",Font=new Font(Font.FontFamily,15,FontStyle.Bold),AutoSize=true});
         panel.Controls.Add(stats);panel.Controls.Add(status);
         panel.Controls.Add(localStart);panel.Controls.Add(step);panel.Controls.Add(reset);panel.Controls.Add(stop);
-        panel.Controls.Add(new Label{Text="InterceptorTGUI (локальный API)",AutoSize=true,Margin=new Padding(3,18,3,3)});
-        panel.Controls.Add(endpoint);panel.Controls.Add(permission);panel.Controls.Add(liveStart);
-        panel.Controls.Add(new Label{Text="Начните новую партию в игре, затем включите автоматику. Ключи берутся из переменных окружения.",AutoSize=true,MaximumSize=new Size(280,0)});
-        layout.Controls.Add(panel,1,0);Controls.Add(layout);
+        panel.Controls.Add(liveStart);
+        panel.Controls.Add(new Label{Text="Начните новую партию в игре. Настройки подключения находятся на отдельной вкладке.",AutoSize=true,MaximumSize=new Size(280,0)});
+        layout.Controls.Add(panel,1,0);
+        var tabs=new TabControl{Dock=DockStyle.Fill};
+        var tetris=new TabPage("Тетрис");tetris.Controls.Add(layout);
+        var wires=new TabPage("Провода");
+        var wirePanel=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,Padding=new Padding(20)};
+        wirePanel.Controls.Add(new Label{Text="PROBLEM COMPUTER / WIRES",AutoSize=true,Font=new Font(Font.FontFamily,15,FontStyle.Bold)});
+        wirePanel.Controls.Add(wireStatus);wirePanel.Controls.Add(wireColors);
+        wirePanel.Controls.Add(wireStart);wirePanel.Controls.Add(wireStop);wires.Controls.Add(wirePanel);
+        var settings=new TabPage("Подключение");
+        var config=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,Padding=new Padding(20)};
+        foreach(var item in new (string Label,Control Input)[]{("Локальный API",endpoint),("ReadKey",readKey),("ActionKey",actionKey)})
+        {config.Controls.Add(new Label{Text=item.Label,AutoSize=true});config.Controls.Add(item.Input);}
+        config.Controls.Add(permission);
+        var save=new Button{Text="Сохранить настройки",Width=280,Height=38};
+        save.Click+=(_,_)=>TrySaveSettings();config.Controls.Add(save);config.Controls.Add(settingsStatus);
+        settings.Controls.Add(config);
+        tabs.TabPages.Add(tetris);tabs.TabPages.Add(wires);tabs.TabPages.Add(settings);Controls.Add(tabs);
+        try
+        {
+            var saved=SettingsStore.Load();endpoint.Text=saved.Endpoint;readKey.Text=saved.ReadKey;actionKey.Text=saved.ActionKey;
+            settingsStatus.Text="Ключи хранятся зашифрованными для текущего пользователя Windows.";
+        }
+        catch(Exception ex){settingsStatus.Text="Настройки недоступны: "+ex.Message;}
+        wireStart.Click+=async (_,_)=>await StartWiresAsync();
+        wireStop.Click+=(_,_)=>{live?.Cancel();wireStatus.Text="Остановка…";};
         timer.Tick+=(_,_)=>LocalStep();
         localStart.Click+=(_,_)=>{if(live is null){timer.Start();status.Text="Локальная автоматика";UpdateButtons();}};
         step.Click+=(_,_)=>LocalStep();
@@ -78,7 +108,7 @@ internal sealed class MainForm : Form
         stop.Click+=(_,_)=>{timer.Stop();live?.Cancel();status.Text=live is null?"Автоматика выключена":"Остановка…";UpdateButtons();};
         permission.CheckedChanged+=(_,_)=>UpdateButtons();
         liveStart.Click+=async (_,_)=>await StartLiveAsync();
-        FormClosing+=(_,_)=>{timer.Stop();live?.Cancel();};
+        FormClosing+=(_,_)=>{timer.Stop();live?.Cancel();TrySaveSettings();};
         local.Reset();RenderLocal();UpdateButtons();
     }
     private void RenderLocal()
@@ -98,8 +128,51 @@ internal sealed class MainForm : Form
         localStart.Enabled=!running&&!timer.Enabled&&!local.GameOver;
         reset.Enabled=!running;step.Enabled=!running&&!timer.Enabled&&!local.GameOver;
         stop.Enabled=running||timer.Enabled;
-        permission.Enabled=endpoint.Enabled=!running;
+        permission.Enabled=endpoint.Enabled=readKey.Enabled=actionKey.Enabled=!running;
         liveStart.Enabled=!running&&!timer.Enabled&&permission.Checked;
+        wireStart.Enabled=!running&&!timer.Enabled&&permission.Checked;
+        wireStop.Enabled=running;
+    }
+    private ConnectionSettings CurrentSettings()=>new(endpoint.Text.Trim(),readKey.Text.Trim(),actionKey.Text.Trim());
+    private void TrySaveSettings()
+    {
+        try{SettingsStore.Save(CurrentSettings());settingsStatus.Text="Сохранено (Windows DPAPI).";}
+        catch(Exception ex){settingsStatus.Text="Ошибка сохранения: "+ex.Message;}
+    }
+    private static HttpClient Connect(ConnectionSettings config)
+    {
+        if(string.IsNullOrWhiteSpace(config.ReadKey)||string.IsNullOrWhiteSpace(config.ActionKey))
+            throw new InvalidOperationException("Укажите ReadKey и ActionKey во вкладке подключения.");
+        return new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false})
+        {BaseAddress=new Uri(config.Endpoint),Timeout=Timeout.InfiniteTimeSpan};
+    }
+    private async Task StartWiresAsync()
+    {
+        if(live is not null||!permission.Checked)return;
+        var cts=new CancellationTokenSource();live=cts;UpdateButtons();
+        wireStatus.Text="Подключение…";wireColors.Controls.Clear();
+        try
+        {
+            var config=CurrentSettings();SettingsStore.Save(config);
+            using var http=Connect(config);
+            var client=new InterceptorClient(http,config.ReadKey,config.ActionKey);
+            var progress=new Progress<WireView>(v=>
+            {
+                if(IsDisposed||live!=cts||cts.IsCancellationRequested)return;
+                wireStatus.Text=v.Message;
+                if(wireColors.Controls.Count!=v.Colors.Length)
+                {
+                    wireColors.Controls.Clear();
+                    foreach(var color in v.Colors)
+                        wireColors.Controls.Add(new Label{Text=color,AutoSize=false,Width=88,Height=32,TextAlign=ContentAlignment.MiddleCenter,
+                            BackColor=Color.FromName(color),ForeColor=color is "yellow" or "cyan" or "orange"?Color.Black:Color.White});
+                }
+            });
+            await Task.Run(()=>new WireRunner(client,progress).RunAsync(cts.Token),cts.Token);
+        }
+        catch(OperationCanceledException) when(cts.IsCancellationRequested){if(!IsDisposed)wireStatus.Text="Остановлено";}
+        catch(Exception ex){if(!IsDisposed)wireStatus.Text="Остановлено: "+ex.Message;}
+        finally{live=null;cts.Dispose();if(!IsDisposed)UpdateButtons();}
     }
     private async Task StartLiveAsync()
     {
@@ -109,11 +182,10 @@ internal sealed class MainForm : Form
         status.Text="Подключение к InterceptorTGUI…";
         try
         {
-            string read=Environment.GetEnvironmentVariable("Interceptor__ReadKey")??throw new InvalidOperationException("Нет Interceptor__ReadKey.");
-            string action=Environment.GetEnvironmentVariable("Interceptor__ActionKey")??throw new InvalidOperationException("Нет Interceptor__ActionKey.");
-            using var http=new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false})
-            {BaseAddress=new Uri(endpoint.Text.Trim()),Timeout=Timeout.InfiniteTimeSpan};
-            var client=new InterceptorClient(http,read,action);
+            var config=CurrentSettings();
+            SettingsStore.Save(config);
+            using var http=Connect(config);
+            var client=new InterceptorClient(http,config.ReadKey,config.ActionKey);
             var progress=new Progress<LiveView>(v=>
             {
                 if(IsDisposed||live!=cts||cts.IsCancellationRequested)return;

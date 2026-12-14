@@ -27,3 +27,11 @@ SDK v1.0.5 uses typed Tetris datasets, SSE cache and ordinary move actions. No h
 ## CI
 
 GitHub Actions runs deterministic tests and builds a Windows x64 artifact. Download ArcadeScienceBM-win-x64 from a successful run. No score spoofing or administrator alert bypass is implemented.
+
+## Connection and wires
+
+The Connection tab saves the local API endpoint and both keys between sessions using Windows DPAPI (CurrentUser) in %LOCALAPPDATA%/ArcadeScienceBM/connection.dat. Environment variables are used only on first run if no saved settings exist. Keys are masked in the UI and not committed. Save explicitly or start a session; closing also saves settings. The permission checkbox is intentionally not persisted.
+
+The Wires tab solves a currently open ProblemComputer wires task by resetting existing selections and using the normal left/right color contacts, then the ordinary confirm button. It verifies the current task before each input and waits for the server result. One task per explicit start. A duplicate/unsupported color or unknown action receipt stops execution.
+
+Updated InterceptorTGUI hosts advertise move_sequence; the app sends one bounded, validated native input sequence per placement and reconciles the actual score and field after it. Older hosts fall back to individual inputs. No artificial maximum level is imposed by the application; the native game's own level cap remains. A stale unexecuted plan is recalculated from a newer frame; unknown dispatch, mismatched state, game over and disconnect remain stop conditions. High-level live performance is not yet verified.

@@ -35,3 +35,8 @@ var game=new LocalGame(42);game.Reset();
 for(int i=0;i<250&&!game.GameOver;i++)game.Step();
 Check(game.Pieces>=50&&game.Lines>0,"seeded smoke simulation");
 Console.WriteLine($"Passed; simulation pieces={game.Pieces} lines={game.Lines} score={game.Score}");
+
+var wires=WireSolver.Plan([new(5,"red"),new(1,"cyan")]);
+Check(wires.Length==4&&wires[0]==new WireClick("left","red")&&wires[1]==new WireClick("right","red")&&wires[3]==new WireClick("right","cyan"),"wire pairs");
+try{WireSolver.Plan([new(1,"red"),new(2,"red")]);throw new Exception("duplicate colors accepted");}catch(InvalidOperationException){}
+Console.WriteLine("Wire tests passed.");
