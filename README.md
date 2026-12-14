@@ -30,7 +30,7 @@ GitHub Actions runs deterministic tests and builds a Windows x64 artifact. Downl
 
 ## Connection and wires
 
-The Connection tab saves the local API endpoint and both keys between sessions using Windows DPAPI (CurrentUser) in %LOCALAPPDATA%/ArcadeScienceBM/connection.dat. Environment variables are used only on first run if no saved settings exist. Keys are masked in the UI and not committed. Save explicitly or start a session; closing also saves settings. The permission checkbox is intentionally not persisted.
+The Connection tab saves the local API endpoint and both keys between sessions using Windows DPAPI (CurrentUser) in `connection.dat` next to the executable (`AppContext.BaseDirectory`). The application folder must be writable. On first run after upgrading, if no local settings exist, the previous `%LOCALAPPDATA%/ArcadeScienceBM/connection.dat` is imported and saved locally; the original is retained as a backup. DPAPI still binds the file to the current Windows user, so copying it to another user or machine may not work. Environment variables are used only on first run if no saved settings exist. Keys are masked in the UI and not committed. Save explicitly or start a session; closing also saves settings. The permission checkbox is intentionally not persisted.
 
 The Wires tab solves a currently open ProblemComputer wires task by resetting existing selections and using the normal left/right color contacts, then the ordinary confirm button. It verifies the current task before each input and waits for the server result. One task per explicit start. A duplicate/unsupported color or unknown action receipt stops execution.
 

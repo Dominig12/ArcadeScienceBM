@@ -3,3 +3,7 @@
 .vs/
 .idea/
 artifacts/
+
+# Local encrypted connection settings
+connection.dat
+connection.dat.*.tmp

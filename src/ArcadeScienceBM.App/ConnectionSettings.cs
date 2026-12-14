@@ -6,14 +6,22 @@ namespace ArcadeScienceBM.App;
 internal sealed record ConnectionSettings(string Endpoint,string ReadKey,string ActionKey);
 internal static class SettingsStore
 {
-    private static readonly string PathName=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ArcadeScienceBM","connection.dat");
+    private static readonly string PathName=Path.Combine(AppContext.BaseDirectory,"connection.dat");
+    private static readonly string LegacyPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ArcadeScienceBM","connection.dat");
     public static ConnectionSettings Load()
     {
-        if(!File.Exists(PathName))return new("http://127.0.0.1:5000",
+        bool migrate=!File.Exists(PathName)&&File.Exists(LegacyPath);
+        var source=migrate?LegacyPath:PathName;
+        if(!File.Exists(source))return new("http://127.0.0.1:5000",
             Environment.GetEnvironmentVariable("Interceptor__ReadKey")??"",
             Environment.GetEnvironmentVariable("Interceptor__ActionKey")??"");
-        byte[] plain=ProtectedData.Unprotect(File.ReadAllBytes(PathName),null,DataProtectionScope.CurrentUser);
-        try{return JsonSerializer.Deserialize<ConnectionSettings>(plain)??throw new InvalidDataException("Пустые настройки.");}
+        byte[] plain=ProtectedData.Unprotect(File.ReadAllBytes(source),null,DataProtectionScope.CurrentUser);
+        try
+        {
+            var settings=JsonSerializer.Deserialize<ConnectionSettings>(plain)??throw new InvalidDataException("Пустые настройки.");
+            if(migrate)Save(settings);
+            return settings;
+        }
         finally{CryptographicOperations.ZeroMemory(plain);}
     }
     public static void Save(ConnectionSettings settings)
