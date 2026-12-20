@@ -6,12 +6,12 @@ using Interceptor.Sdk;
 namespace ArcadeScienceBM.App;
 
 internal sealed record WireView(string Message,string[] Colors);
-internal sealed class WireRunner(InterceptorClient client,IProgress<WireView> progress)
+internal sealed class WireRunner(InterceptorClient client,GameWindowId window,IProgress<WireView> progress)
 {
     private async Task<DatasetRecord<ProblemComputerReading>> ReadAsync(CancellationToken ct)
     {
         var all=await client.GetDatasetAsync(DatasetKeys.ProblemComputer,ct);
-        return all.Length==1?all[0]:throw new InvalidOperationException("Откройте ровно один ProblemComputer.");
+        return window.Find(all)??throw new InvalidOperationException("Выбранное окно ProblemComputer закрыто или переоткрыто. Выберите его заново.");
     }
     private static string Fingerprint(ProblemComputerReading data)=>string.Join("|",
         (data.Task?.Pairs??[]).OrderBy(p=>p.Id).Select(p=>$"{p.Id}:{p.Color}"));
@@ -34,8 +34,7 @@ internal sealed class WireRunner(InterceptorClient client,IProgress<WireView> pr
             throw new InvalidOperationException("Откройте задачу «Провода» в игре.");
         var plan=WireSolver.Plan(pairs.Select(p=>new WirePair(p.Id,p.Color)));
         string task=Fingerprint(r.Value);
-        var target=(await client.Actions.GetTargetsAsync(ct)).SingleOrDefault(t=>t.Identity==r.Identity&&
-            t.Generation==r.Generation&&t.InterfaceName=="ProblemComputer")
+        var target=GameWindows.Target(window,await client.Actions.GetTargetsAsync(ct),true)
             ??throw new InvalidOperationException("Нет авторизованного ProblemComputer.");
         var colors=pairs.Select(p=>p.Color).ToArray();
         Check(await ReadAsync(ct),target,task);
@@ -75,3 +74,4 @@ internal sealed class WireRunner(InterceptorClient client,IProgress<WireView> pr
         {throw new InvalidOperationException("Серверный результат не получен.");}
     }
 }
+

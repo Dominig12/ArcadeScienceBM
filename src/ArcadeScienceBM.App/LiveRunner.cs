@@ -10,7 +10,7 @@ public sealed record LiveView(string[] Rows,int Score,int Lines,int Level,string
 
 // Only native movement controls. A game must be started by the operator.
 // Any unexpected lock, ambiguous board, stale data, window change or command error stops the bot.
-public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> progress)
+internal sealed class LiveRunner(InterceptorClient client,GameWindowId window,IProgress<LiveView> progress)
 {
     private DatasetCacheView<TetrisReading>? latest;
     private readonly Solver solver=new();
@@ -23,8 +23,7 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
     {
         var view=Volatile.Read(ref latest);
         if(view is null||!view.IsSynchronized)return null;
-        if(view.Records.Count>1)throw new InvalidOperationException("Оставьте открытым только один тетрис.");
-        return view.Records.SingleOrDefault();
+        return window.Find(view.Records)??throw new InvalidOperationException("Выбранное окно тетриса закрыто или переоткрыто. Выберите его заново.");
     }
     private void Display(TetrisDisplay d,string status)
     {
@@ -84,8 +83,7 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
                 {throw new InvalidOperationException("Канал действий отключён в InterceptorTGUI. Проверьте ActionsEnabled и перезапустите хост.",ex);}
                 catch(HttpRequestException ex) when(ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {throw new InvalidOperationException("ActionKey отклонён. Проверьте ключ действий в настройках подключения.",ex);}
-                target=targets.SingleOrDefault(t=>t.Identity==r.Identity&&t.Generation==r.Generation
-                    &&t.InterfaceName is ("ArcadeTetris" or "NtosTetris")&&t.Actions.Contains("move"));
+                target=GameWindows.Target(window,targets,false);
                 if(target is not null)break;
                 if(DateTimeOffset.UtcNow>=until)
                     throw new InvalidOperationException("Чтение работает, но нет активного слушателя действий. Обновите InterceptorTGUI, переоткройте окно тетриса и проверьте, что оно доступно для управления.");
@@ -172,3 +170,4 @@ public sealed class LiveRunner(InterceptorClient client,IProgress<LiveView> prog
         }
     }
 }
+

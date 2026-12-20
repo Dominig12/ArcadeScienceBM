@@ -61,10 +61,21 @@ internal sealed class MainForm : Form
     private readonly FlowLayoutPanel wireColors=new(){AutoSize=true,WrapContents=true,MaximumSize=new Size(600,0)};
     private readonly Button wireStart=new(){Text="▶ Решить провода",Width=280,Height=38};
     private readonly Button wireStop=new(){Text="■ Остановить",Width=280,Height=38};
+    private readonly ComboBox tetrisWindows=new(){DropDownStyle=ComboBoxStyle.DropDownList,Width=280,DropDownWidth=650};
+    private readonly ComboBox problemWindows=new(){DropDownStyle=ComboBoxStyle.DropDownList,Width=560,DropDownWidth=680};
+    private readonly Label tetrisDiscovery=new(){AutoSize=true,MaximumSize=new Size(280,0),Text="Выберите окно Interceptor."};
+    private readonly Label problemDiscovery=new(){AutoSize=true,MaximumSize=new Size(560,0),Text="Выберите окно Interceptor."};
+    private readonly Button refreshTetris=new(){Text="Обновить окна",Width=280,Height=30};
+    private readonly Button refreshProblem=new(){Text="Обновить окна",Width=280,Height=30};
+    private readonly System.Windows.Forms.Timer windowTimer=new(){Interval=2000};
+    private readonly TabControl tabs=new(){Dock=DockStyle.Fill};
+    private readonly CancellationTokenSource closing=new();
+    private readonly bool managed=Environment.GetEnvironmentVariable("BM_TOOLS_MANAGED")=="1";
+    private bool refreshing;
     private CancellationTokenSource? live;
     public MainForm()
     {
-        Text="ArcadeScienceBM — Tetris";
+        Text="ArcadeScienceBM — игры Interceptor";
         MinimumSize=new Size(680,560);Size=new Size(760,680);
         var layout=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=2,RowCount=1,Padding=new Padding(12)};
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,55));
@@ -74,16 +85,20 @@ internal sealed class MainForm : Form
         panel.Controls.Add(new Label{Text="TETRIS / AUTOPILOT",Font=new Font(Font.FontFamily,15,FontStyle.Bold),AutoSize=true});
         panel.Controls.Add(stats);panel.Controls.Add(status);
         panel.Controls.Add(localStart);panel.Controls.Add(step);panel.Controls.Add(reset);panel.Controls.Add(stop);
+        panel.Controls.Add(new Label{Text="Окно игры",AutoSize=true});
+        panel.Controls.Add(tetrisWindows);panel.Controls.Add(refreshTetris);panel.Controls.Add(tetrisDiscovery);
         panel.Controls.Add(liveStart);
-        panel.Controls.Add(new Label{Text="Начните новую партию в игре. Настройки подключения находятся на отдельной вкладке.",AutoSize=true,MaximumSize=new Size(280,0)});
+        panel.Controls.Add(new Label{Text="Начните новую партию (счёт 0). Разрешение на автоматизацию — на вкладке «Подключение».",AutoSize=true,MaximumSize=new Size(280,0)});
         layout.Controls.Add(panel,1,0);
-        var tabs=new TabControl{Dock=DockStyle.Fill};
         var tetris=new TabPage("Тетрис");tetris.Controls.Add(layout);
         var wires=new TabPage("Провода");
         var wirePanel=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,Padding=new Padding(20)};
         wirePanel.Controls.Add(new Label{Text="PROBLEM COMPUTER / WIRES",AutoSize=true,Font=new Font(Font.FontFamily,15,FontStyle.Bold)});
+        wirePanel.Controls.Add(new Label{Text="Окно Problem Computer",AutoSize=true});
+        wirePanel.Controls.Add(problemWindows);wirePanel.Controls.Add(refreshProblem);wirePanel.Controls.Add(problemDiscovery);
         wirePanel.Controls.Add(wireStatus);wirePanel.Controls.Add(wireColors);
-        wirePanel.Controls.Add(wireStart);wirePanel.Controls.Add(wireStop);wires.Controls.Add(wirePanel);
+        wirePanel.Controls.Add(wireStart);wirePanel.Controls.Add(wireStop);
+        wirePanel.Controls.Add(new Label{Text="Разрешение на автоматизацию — на вкладке «Подключение».",AutoSize=true});wires.Controls.Add(wirePanel);
         var settings=new TabPage("Подключение");
         var config=new FlowLayoutPanel{Dock=DockStyle.Fill,FlowDirection=FlowDirection.TopDown,WrapContents=false,AutoScroll=true,Padding=new Padding(20)};
         foreach(var item in new (string Label,Control Input)[]{("Локальный API",endpoint),("ReadKey",readKey),("ActionKey",actionKey)})
@@ -96,9 +111,21 @@ internal sealed class MainForm : Form
         try
         {
             var saved=SettingsStore.Load();endpoint.Text=saved.Endpoint;readKey.Text=saved.ReadKey;actionKey.Text=saved.ActionKey;
-            settingsStatus.Text="Ключи хранятся зашифрованными для текущего пользователя Windows.";
+            settingsStatus.Text=managed
+                ?(saved.ActionKey.Length>0?"Подключение управляется InterceptorTGUI. Ключи переданы при запуске.":"Подключение управляется InterceptorTGUI. Только чтение: перезапустите сервис с доступом к действиям.")
+                :"Ключи хранятся зашифрованными для текущего пользователя Windows.";
         }
         catch(Exception ex){settingsStatus.Text="Настройки недоступны: "+ex.Message;}
+        save.Enabled=!managed;
+        tetrisWindows.SelectedIndexChanged+=(_,_)=>UpdateButtons();
+        problemWindows.SelectedIndexChanged+=(_,_)=>UpdateButtons();
+        refreshTetris.Click+=async (_,_)=>await RefreshWindowsAsync(false);
+        refreshProblem.Click+=async (_,_)=>await RefreshWindowsAsync(true);
+        windowTimer.Tick+=async (_,_)=>await RefreshActiveTabAsync();
+        tabs.SelectedIndexChanged+=async (_,_)=>await RefreshActiveTabAsync();
+        foreach(var input in new[]{endpoint,readKey,actionKey})
+            input.TextChanged+=(_,_)=>InvalidateWindows();
+        Shown+=async (_,_)=>{windowTimer.Start();await RefreshActiveTabAsync();};
         wireStart.Click+=async (_,_)=>await StartWiresAsync();
         wireStop.Click+=(_,_)=>{live?.Cancel();wireStatus.Text="Остановка…";};
         timer.Tick+=(_,_)=>LocalStep();
@@ -108,7 +135,7 @@ internal sealed class MainForm : Form
         stop.Click+=(_,_)=>{timer.Stop();live?.Cancel();status.Text=live is null?"Автоматика выключена":"Остановка…";UpdateButtons();};
         permission.CheckedChanged+=(_,_)=>UpdateButtons();
         liveStart.Click+=async (_,_)=>await StartLiveAsync();
-        FormClosing+=(_,_)=>{timer.Stop();live?.Cancel();TrySaveSettings();};
+        FormClosing+=(_,_)=>{timer.Stop();windowTimer.Stop();closing.Cancel();live?.Cancel();if(!managed)TrySaveSettings();};
         local.Reset();RenderLocal();UpdateButtons();
     }
     private void RenderLocal()
@@ -128,11 +155,79 @@ internal sealed class MainForm : Form
         localStart.Enabled=!running&&!timer.Enabled&&!local.GameOver;
         reset.Enabled=!running;step.Enabled=!running&&!timer.Enabled&&!local.GameOver;
         stop.Enabled=running||timer.Enabled;
-        permission.Enabled=endpoint.Enabled=readKey.Enabled=actionKey.Enabled=!running;
-        liveStart.Enabled=!running&&!timer.Enabled&&permission.Checked;
-        wireStart.Enabled=!running&&!timer.Enabled&&permission.Checked;
+        endpoint.Enabled=readKey.Enabled=actionKey.Enabled=!running&&!managed;
+        tetrisWindows.Enabled=problemWindows.Enabled=!running;
+        refreshTetris.Enabled=refreshProblem.Enabled=!running&&!refreshing;
+        permission.Enabled=!running&&!string.IsNullOrWhiteSpace(actionKey.Text);
+        liveStart.Enabled=!running&&!timer.Enabled&&permission.Checked&&tetrisWindows.SelectedItem is GameWindowChoice{CanStart:true};
+        wireStart.Enabled=!running&&!timer.Enabled&&permission.Checked&&problemWindows.SelectedItem is GameWindowChoice{CanStart:true};
         wireStop.Enabled=running;
     }
+    private void InvalidateWindows()
+    {
+        tetrisWindows.Items.Clear();problemWindows.Items.Clear();
+        tetrisDiscovery.Text=problemDiscovery.Text="Настройки изменились. Обновите список окон.";
+        UpdateButtons();
+    }
+    private Task RefreshActiveTabAsync()=>tabs.SelectedIndex switch
+    {
+        0=>RefreshWindowsAsync(false),
+        1=>RefreshWindowsAsync(true),
+        _=>Task.CompletedTask
+    };
+    private async Task RefreshWindowsAsync(bool wires)
+    {
+        var picker=wires?problemWindows:tetrisWindows;
+        var label=wires?problemDiscovery:tetrisDiscovery;
+        if(refreshing||live is not null||closing.IsCancellationRequested||picker.DroppedDown)return;
+        var config=CurrentSettings();
+        if(string.IsNullOrWhiteSpace(config.ReadKey))
+        {
+            label.Text="Укажите ReadKey во вкладке подключения или запустите приложение из Interceptor.";
+            return;
+        }
+        refreshing=true;UpdateButtons();
+        try
+        {
+            using var timeout=CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            using var http=Connect(config);
+            var client=new InterceptorClient(http,config.ReadKey,string.IsNullOrWhiteSpace(config.ActionKey)?null:config.ActionKey);
+            var list=await GameWindows.DiscoverAsync(client,wires,timeout.Token);
+            if(closing.IsCancellationRequested||live is not null||config!=CurrentSettings()||picker.DroppedDown)return;
+            var selected=(picker.SelectedItem as GameWindowChoice)?.Id;
+            if(!picker.Items.Cast<GameWindowChoice>().SequenceEqual(list.Choices))
+            {
+                picker.BeginUpdate();
+                try
+                {
+                    picker.Items.Clear();
+                    picker.Items.AddRange(list.Choices);
+                    picker.SelectedIndex=Array.FindIndex(list.Choices,c=>c.Id==selected);
+                }
+                finally{picker.EndUpdate();}
+            }
+            label.Text=list.Status;
+            if(selected is not null&&picker.SelectedIndex<0)
+                label.Text="Выбранное окно больше недоступно. Выберите окно заново. "+list.Status;
+        }
+        catch(Exception ex)
+        {
+            if(!closing.IsCancellationRequested&&live is null&&config==CurrentSettings())
+            {
+                picker.Items.Clear();
+                label.Text=ex switch
+                {
+                    OperationCanceledException=>"Interceptor не ответил вовремя. Проверьте, запущен ли хост.",
+                    System.Net.Http.HttpRequestException{StatusCode:System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden}
+                        =>"ReadKey отклонён. Проверьте ключ подключения.",
+                    _=>"Не удалось получить окна: "+ex.Message
+                };
+            }
+        }
+        finally{refreshing=false;if(!closing.IsCancellationRequested&&!IsDisposed)UpdateButtons();}
+    }
+
     private ConnectionSettings CurrentSettings()=>new(endpoint.Text.Trim(),readKey.Text.Trim(),actionKey.Text.Trim());
     private void TrySaveSettings()
     {
@@ -141,14 +236,14 @@ internal sealed class MainForm : Form
     }
     private static HttpClient Connect(ConnectionSettings config)
     {
-        if(string.IsNullOrWhiteSpace(config.ReadKey)||string.IsNullOrWhiteSpace(config.ActionKey))
-            throw new InvalidOperationException("Укажите ReadKey и ActionKey во вкладке подключения.");
+        if(string.IsNullOrWhiteSpace(config.ReadKey))
+            throw new InvalidOperationException("Укажите ReadKey во вкладке подключения.");
         return new HttpClient(new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false})
-        {BaseAddress=new Uri(config.Endpoint),Timeout=Timeout.InfiniteTimeSpan};
+        {BaseAddress=new Uri(config.Endpoint),Timeout=TimeSpan.FromSeconds(10)};
     }
     private async Task StartWiresAsync()
     {
-        if(live is not null||!permission.Checked)return;
+        if(live is not null||!permission.Checked||problemWindows.SelectedItem is not GameWindowChoice{CanStart:true} choice)return;
         var cts=new CancellationTokenSource();live=cts;UpdateButtons();
         wireStatus.Text="Подключение…";wireColors.Controls.Clear();
         try
@@ -160,7 +255,7 @@ internal sealed class MainForm : Form
             {
                 if(IsDisposed||live!=cts||cts.IsCancellationRequested)return;
                 wireStatus.Text=v.Message;
-                if(wireColors.Controls.Count!=v.Colors.Length)
+                if(!wireColors.Controls.Cast<Control>().Select(c=>c.Text).SequenceEqual(v.Colors))
                 {
                     wireColors.Controls.Clear();
                     foreach(var color in v.Colors)
@@ -168,15 +263,15 @@ internal sealed class MainForm : Form
                             BackColor=Color.FromName(color),ForeColor=color is "yellow" or "cyan" or "orange"?Color.Black:Color.White});
                 }
             });
-            await Task.Run(()=>new WireRunner(client,progress).RunAsync(cts.Token),cts.Token);
+            await Task.Run(()=>new WireRunner(client,choice.Id,progress).RunAsync(cts.Token),cts.Token);
         }
         catch(OperationCanceledException) when(cts.IsCancellationRequested){if(!IsDisposed)wireStatus.Text="Остановлено";}
         catch(Exception ex){if(!IsDisposed)wireStatus.Text="Остановлено: "+ex.Message;}
-        finally{live=null;cts.Dispose();if(!IsDisposed)UpdateButtons();}
+        finally{live=null;cts.Dispose();if(!IsDisposed&&!closing.IsCancellationRequested){UpdateButtons();await RefreshActiveTabAsync();}}
     }
     private async Task StartLiveAsync()
     {
-        if(live is not null||!permission.Checked)return;
+        if(live is not null||!permission.Checked||tetrisWindows.SelectedItem is not GameWindowChoice{CanStart:true} choice)return;
         timer.Stop();
         var cts=new CancellationTokenSource();live=cts;UpdateButtons();
         status.Text="Подключение к InterceptorTGUI…";
@@ -192,14 +287,15 @@ internal sealed class MainForm : Form
                 board.ShowRows(v.Rows);stats.Text=$"Очки: {v.Score}   Линии: {v.Lines}\nУровень: {v.Level}   Следующая: {v.Next}";
                 status.Text=v.Status;
             });
-            await Task.Run(()=>new LiveRunner(client,progress).RunAsync(cts.Token),cts.Token);
+            await Task.Run(()=>new LiveRunner(client,choice.Id,progress).RunAsync(cts.Token),cts.Token);
             status.Text="Автоматика выключена";
         }
         catch(OperationCanceledException) when(cts.IsCancellationRequested){if(!IsDisposed)status.Text="Автоматика выключена";}
         catch(Exception ex){if(!IsDisposed)status.Text="Остановлено: "+ex.Message;}
         finally
         {
-            live=null;cts.Dispose();if(!IsDisposed)UpdateButtons();
+            live=null;cts.Dispose();if(!IsDisposed&&!closing.IsCancellationRequested){UpdateButtons();await RefreshActiveTabAsync();}
         }
     }
 }
+
